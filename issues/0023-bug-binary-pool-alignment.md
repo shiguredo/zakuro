@@ -2,8 +2,8 @@
 
 - Created: 2026-08-27
 - Completed: {YYYY-MM-DD}
-- Branch: feature/fix-binary-pool-alignment
-- Polished: 2026-09-07
+- Branch: feature/fix-binary-pool-strict-aliasing
+- Polished: 2026-11-30
 
 ## 目的
 
@@ -31,10 +31,10 @@ aliasing rule に違反するため undefined behavior である。
 
 実害 (クラッシュなど) は確認できていない点に注意する。アラインメントについては、
 デフォルトの `operator new` / `operator new[]` は C++17 以降
-`__STDCPP_DEFAULT_NEW_ALIGNMENT__` (64 ビット環境では `alignof(max_align_t)` と同じ値、
-g++ 13 / clang 18 の x86_64 で実測 16) に整列させたストレージを返すことが規格で保証されており、
-`alignof(uint64_t)` (実測 8) は常に満たされる。したがってアラインメント違反は発生せず、
-macOS arm64 (動作環境: README.md) で SIGBUS するという懸念は誤りである。
+`__STDCPP_DEFAULT_NEW_ALIGNMENT__` に整列させたストレージを返すことが規格で保証されており、
+`__STDCPP_DEFAULT_NEW_ALIGNMENT__` は g++ 13 / clang 18 の x86_64 で実測 16 である。
+`alignof(uint64_t)` (実測 8) はこれを超えないため、アラインメント違反は発生しない。
+したがって macOS arm64 (動作環境: README.md) で SIGBUS するという懸念は誤りである。
 UBSan (`-fsanitize=undefined,alignment`) / ASan も type-punning を検知しない
 (現行コードをそのままビルドしても UBSan の報告はないことを x86_64 で実測確認済み)。
 
@@ -48,28 +48,37 @@ cast from 'uint8_t *' (aka 'unsigned char *') to 'uint64_t *'
 
 ## 設計方針
 
-以下のいずれかで対処する。
+`std::memcpy` 化を採用する。`std::vector<uint64_t>` 化も同じ違反を解消できるが、
+`bin_` の型と `Get` の読み出し経路を広く変える必要があるため採用しない。
 
-- **std::memcpy 化**: `uint64_t value = engine_(); std::memcpy(p, &value, sizeof(uint64_t));` に置換
-  - strict aliasing 違反を解消し、`-Wcast-align` の警告も消える。最も無難
+- **std::memcpy 化 (採用)**: `uint64_t value = engine_(); std::memcpy(p, &value, sizeof(uint64_t));` に置換
+  - strict aliasing 違反を解消し、`-Wcast-align` の警告も消える。変更範囲が最小で最も無難
   - `binary_pool.h` に `#include <cstring>` を追加する (現状は include していない)
-- **std::vector<uint64_t> 化**: `bin_` を `std::vector<uint64_t>` に変え、
+- **std::vector<uint64_t> 化 (代替案)**: `bin_` を `std::vector<uint64_t>` に変え、
   `Get` の中でだけ `reinterpret_cast<const uint8_t*>(bin_.data())` として扱う
   - `std::vector<uint64_t>` は `uint64_t` の配列として確保されるためアラインメントも
     正しく、`Get` は char 型経由の読み出しなので strict aliasing 違反にならない
   - `Get` の `(const char*)bin_.get()` を `bin_.data()` 経由に変更する必要があり、
     変更範囲は memcpy 化より広い
 
-前者の `std::memcpy` が変更範囲が最小。コンパイラは最適化で `mov` 1 命令に潰す。
+`std::memcpy` は最適化で 1 回のストア命令に潰れる。
 
 ## 完了条件
 
 - `src/binary_pool.h` の `BinaryPool` コンストラクタから `*(uint64_t*)p` の type-punning が
-  排除されていること (memcpy 化または `std::vector<uint64_t>` 化)
-- Clang の `-Wcast-align` (または GCC の `-Wcast-align=strict`) 付きでビルドが通り、
-  `binary_pool.h` に起因する警告が 0 件であること (現行コードでは 1 件警告が出る)
+  排除され、`std::memcpy` による書き込みに置換されていること
+- `src/binary_pool.h` に `#include <cstring>` が追加されていること
+- Clang の `-Wcast-align` (または GCC の `-Wcast-align=strict`) 付きでビルドが成功し、
+  `binary_pool.h` に起因する警告が 0 件であること (現行コードでは 1 件警告が出る)。
+  `-Wcast-align` は `CMakeLists.txt` の `target_compile_options` に一時的に追加するなどして
+  確認し、恒久的に有効化するかは本 issue の範囲外とする
 - `--sora-data-channels` 経由のシナリオでデータチャネルメッセージの送受信が
-  従来どおり動作すること (生成されるバイナリは疑似乱数のため実質の挙動は変わらない)。
-  アラインメント由来のクラッシュは元々発生しないため、実機での再現試験は不要。
+  従来どおり動作すること。`test/test_config_json.py` の
+  `test_valid_data_channels_are_accepted` が設定キー `sora.data-channels`
+  (CLI の `--sora-data-channels` に対応) 経由で `BinaryPool::Get` を実行するため、
+  このテストが pass すること。書き込む `engine_()` の値は変わらないため、コード変更に
+  よって生成されるバイト列が変わることはなく、受信側の挙動も変わらない
+- 既存の pytest (test/ 配下) が失敗しないこと
+- アラインメント由来のクラッシュは元々発生しないため、実機での再現試験は不要。
   なお、UBSan / ASan を有効にするビルドオプションは現状リポジトリに存在しないため、
   検証は静的解析で行う
